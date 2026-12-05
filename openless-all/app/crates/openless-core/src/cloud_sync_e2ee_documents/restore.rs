@@ -283,17 +283,16 @@ pub async fn apply_sync_restore(
                     return Err(DocumentError::RecoveryRequired);
                 }
             }
+            restore_local_rollback_state(lease.as_mut(), &journal.local_before)
+                .await
+                .map_err(|_| DocumentError::RecoveryRequired)?;
+            journal.phase = Phase::RolledBack;
+            save_journal(&journal, storage, protector)
+                .await
+                .map_err(|_| DocumentError::RecoveryRequired)?;
+            let _ = finish(&journal, lease.as_mut(), storage).await?;
+            return Err(DocumentError::RestoreRolledBack);
         }
-    }
-        restore_local_rollback_state(lease.as_mut(), &journal.local_before)
-            .await
-            .map_err(|_| DocumentError::RecoveryRequired)?;
-        journal.phase = Phase::RolledBack;
-        save_journal(&journal, storage, protector)
-            .await
-            .map_err(|_| DocumentError::RecoveryRequired)?;
-        let _ = finish(&journal, lease.as_mut(), storage).await?;
-        return Err(DocumentError::RestoreRolledBack);
     }
     journal.phase = Phase::Committed;
     save_journal(&journal, storage, protector)
