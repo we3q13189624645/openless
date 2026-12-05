@@ -212,7 +212,14 @@ impl CoreSyncStore {
         effects
             .apply_target(target)
             .await
-            .map_err(|_| DocumentError::CaptureFailed)
+            .map_err(|error| {
+                log::warn!(
+                    "[e2ee-capture] stage=runtime_effects code={:?} message={}",
+                    error.code,
+                    error.message
+                );
+                DocumentError::CaptureFailed
+            })
     }
 
     pub fn is_recovering(&self) -> bool {

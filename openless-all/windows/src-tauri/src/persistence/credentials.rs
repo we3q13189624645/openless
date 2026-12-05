@@ -904,6 +904,10 @@ fn migrate_channels(root: &mut CredsRoot) -> bool {
         root.metadata_revision = root.metadata_revision.saturating_add(1);
     }
     let changed = asr_changed || llm_changed || seeded || selection_changed;
+    log::warn!(
+        "[e2ee-restore] stage=host_migrate_channels before_asr={active_asr} after_asr={} seeded={seeded} selection_changed={selection_changed}",
+        root.active.asr
+    );
     // Omni uses its own explicit provider selection.
     migrate_legacy_omni_slot(&mut root.omni) || changed
 }
@@ -924,6 +928,7 @@ fn seed_default_channels(root: &mut CredsRoot) -> bool {
     {
         if root.providers.asr.is_empty() {
             let id = crate::asr::local::foundry::PROVIDER_ID.to_string();
+            log::warn!("[e2ee-restore] stage=host_seed_foundry channel_id={id}");
             root.providers.asr.insert(
                 id.clone(),
                 CredsAsrEntry {
@@ -2902,6 +2907,11 @@ impl CredentialsVault {
             let mut root =
                 load_credentials_readonly_into_cache_with(load_credentials_for_recovery_readonly)?;
             migrate_channels(&mut root);
+            log::warn!(
+                "[e2ee-restore] stage=host_export_readonly asr_active={} asr_count={}",
+                root.active.asr,
+                root.providers.asr.len()
+            );
             Ok(root)
         })
     }

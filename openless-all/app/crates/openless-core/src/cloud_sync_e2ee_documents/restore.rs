@@ -18,6 +18,46 @@ use super::validate::{
     excluded_preference_document, uuid_v4, validate_scope, validate_sync_documents,
 };
 
+/// Diagnostic-only snapshot of a channel's selection-relevant flags. Secrets and
+/// configuration are intentionally excluded (issue #1521 instrumentation).
+fn asr_channel_fingerprint(channel: &ChannelRecord) -> (String, bool, u32, bool) {
+    (
+        channel.id.clone(),
+        channel.enabled,
+        channel.order,
+        channel.active,
+    )
+}
+
+/// Logs the DocumentKind/id identities present in a set, plus which identities are
+/// missing from the other set. No document values, credentials, paths or content are logged.
+fn log_set_diff(stage: &str, expected: &DocumentSet, actual: &DocumentSet) {
+    use crate::cloud_sync_e2ee_protocol::types::DocumentKind;
+    let expected_ids: std::collections::BTreeSet<(DocumentKind, String)> = expected
+        .documents
+        .iter()
+        .map(|doc| (doc.kind, doc.id.clone()))
+        .collect();
+    let actual_ids: std::collections::BTreeSet<(DocumentKind, String)> = actual
+        .documents
+        .iter()
+        .map(|doc| (doc.kind, doc.id.clone()))
+        .collect();
+    let missing: Vec<String> = expected_ids
+        .difference(&actual_ids)
+        .map(|(kind, id)| format!("{kind:?}:{id}"))
+        .collect();
+    let extra: Vec<String> = actual_ids
+        .difference(&expected_ids)
+        .map(|(kind, id)| format!("{kind:?}:{id}"))
+        .collect();
+    log::warn!(
+        "[e2ee-restore] stage={stage} expected_docs={} actual_docs={} missing={missing:?} extra={extra:?}",
+        expected_ids.len(),
+        actual_ids.len()
+    );
+}
+
 pub struct RestorePlan {
     desired: ValidatedSyncDocuments,
     context: RestoreContext,
@@ -225,11 +265,26 @@ pub async fn apply_sync_restore(
     lease.mark_recovery_pending(&journal.operation_id)?;
     save_journal(&journal, storage, protector).await?;
     lease.mark_journal_ready(&journal.operation_id)?;
-    if replace_and_verify(lease.as_mut(), after).await.is_err() {
-        let before = validate_sync_documents(journal.before.clone(), journal.observed_revision)?;
-        if replace_and_verify(lease.as_mut(), before).await.is_err() {
-            return Err(DocumentError::RecoveryRequired);
+    match replace_and_verify(lease.as_mut(), after).await {
+        Ok(()) => {}
+        Err(first_error) => {
+            log::warn!(
+                "[e2ee-restore] stage=replace_after error={first_error:?} operation_id={}",
+                journal.operation_id
+            );
+            let before = validate_sync_documents(journal.before.clone(), journal.observed_revision)?;
+            match replace_and_verify(lease.as_mut(), before).await {
+                Ok(()) => {}
+                Err(rollback_error) => {
+                    log::warn!(
+                        "[e2ee-restore] stage=rollback_verify error={rollback_error:?} operation_id={}",
+                        journal.operation_id
+                    );
+                    return Err(DocumentError::RecoveryRequired);
+                }
+            }
         }
+    }
         restore_local_rollback_state(lease.as_mut(), &journal.local_before)
             .await
             .map_err(|_| DocumentError::RecoveryRequired)?;
@@ -348,6 +403,24 @@ fn preserve_applicable_asr_selection(
             )
         })?;
     let mut active = std::collections::BTreeSet::new();
+    let after_channel_fingerprints: Vec<(String, String, bool, u32, bool)> = after
+        .documents
+        .iter()
+        .filter(|doc| doc.kind == DocumentKind::Channels)
+        .filter_map(|doc| {
+            serde_json::from_value::<ChannelRecord>(doc.value.clone())
+                .ok()
+                .map(|channel| {
+                    (
+                        channel.namespace.as_str().to_string(),
+                        channel.id.clone(),
+                        channel.enabled,
+                        channel.order,
+                        channel.active,
+                    )
+                })
+        })
+        .collect();
     for doc in after
         .documents
         .iter()
@@ -359,6 +432,9 @@ fn preserve_applicable_asr_selection(
             active.insert(channel.namespace);
         }
     }
+    log::warn!(
+        "[e2ee-restore] stage=preserve_asr foreign_local_active={foreign_local_active} active_namespaces={active:?} after_channels={after_channel_fingerprints:?}"
+    );
     if foreign_local_active && !active.contains(&SyncNamespace::Asr) {
         if let Some(current) = before.documents.iter().find(|doc| {
             doc.kind == DocumentKind::Channels
@@ -397,6 +473,15 @@ fn preserve_applicable_asr_selection(
     {
         let mut value: DeviceProfileRecord = serde_json::from_value(profile.value.clone())
             .map_err(|_| DocumentError::InvalidDocument)?;
+        let profile_fingerprints: Vec<(String, bool, u32, bool)> = value
+            .channels
+            .iter()
+            .filter(|channel| channel.namespace == SyncNamespace::Asr)
+            .map(asr_channel_fingerprint)
+            .collect();
+        log::warn!(
+            "[e2ee-restore] stage=preserve_asr local_profile_asr_channels={profile_fingerprints:?}"
+        );
         for channel in &mut value.channels {
             if active.contains(&channel.namespace) {
                 channel.active = false;
@@ -539,6 +624,7 @@ async fn replace_and_verify(
     if actual.set.documents != expected.set.documents
         || actual.set.tombstones != expected.set.tombstones
     {
+        log_set_diff("replace_and_verify", &expected.set, &actual.set);
         return Err(DocumentError::RecoveryRequired);
     }
     Ok(())
